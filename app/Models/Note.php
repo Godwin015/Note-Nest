@@ -17,12 +17,19 @@ class Note extends Model
         'category',
         'color',
         'is_pinned',
+        'version',
+        'last_conflict',
+    ];
+
+    protected $attributes = [
+        'version' => 1,
     ];
 
     protected function casts(): array
     {
         return [
             'is_pinned' => 'boolean',
+            'last_conflict' => 'array',
         ];
     }
 

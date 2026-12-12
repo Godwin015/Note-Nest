@@ -56,6 +56,8 @@ type Note = {
   is_pinned: boolean;
   created_at: string;
   updated_at: string;
+  version: number;
+  last_conflict?: object | null;
 };
 
 type AuthenticatedUser = {
@@ -544,6 +546,18 @@ useEffect(() => {
 
       await initializeCsrf();
 
+      const payload: any = {
+        title: title.trim(),
+        content: content,
+        category: noteCategory || null,
+        color: noteColor,
+      };
+
+      // Phase 3: Include version for optimistic locking
+      if (isEditing && editingNote) {
+        payload.version = editingNote.version;
+      }
+
       const response = await apiFetch(
           isEditing ? `/notes/${editingNote.id}` : '/notes',
           {
@@ -551,16 +565,29 @@ useEffect(() => {
               headers: {
                   'Content-Type': 'application/json',
               },
-              body: JSON.stringify({
-                  title: title.trim(),
-                  content: content,
-                  category: noteCategory || null,
-                  color: noteColor,
-              }),
+              body: JSON.stringify(payload),
           },
       );
 
       const result = await response.json();
+
+      // Handle conflict response (409) - conflict resolved automatically
+      if (response.status === 409) {
+        // Conflict detected and auto-merged by server
+        const mergedNote = result.data;
+        setEditingNote(mergedNote);
+        setTitle(mergedNote.title);
+        setContent(mergedNote.content);
+        setNoteCategory(mergedNote.category ?? 'personal');
+        setNoteColor(mergedNote.color ?? '#FFFFFF');
+        
+        setError(
+          result.message || 
+          'Your changes were merged with updates from another device'
+        );
+        // Don't close form or reload, let user see merged version
+        return;
+      }
 
       if (!response.ok) {
         const validationMessage = result.errors

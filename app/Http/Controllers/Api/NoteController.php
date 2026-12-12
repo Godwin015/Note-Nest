@@ -211,15 +211,160 @@ class NoteController extends Controller
                 'string',
                 'regex:/^#[0-9A-Fa-f]{6}$/',
             ],
+
+            // Phase 3: Concurrency Control - Version field for optimistic locking
+            'version' => ['sometimes', 'nullable', 'integer', 'min:1'],
         ]);
 
-        $note->update($validated);
+        $clientVersion = $validated['version'] ?? null;
+        if (isset($validated['version'])) {
+            unset($validated['version']);  // Don't update version field directly
+        }
+
+        // Refresh note from database to get current version
         $note->refresh();
 
+        // Check if version was provided and differs from current (optimistic locking)
+        if ($clientVersion !== null && $note->version !== $clientVersion) {
+            // Conflict detected: Someone else edited since user loaded the note
+            // Attempt smart merge of changes
+            $merged = $this->smartMerge(
+                original: $note->getOriginal(),
+                clientData: $validated,
+                currentData: $note->getAttributes(),
+                note: $note
+            );
+
+            $note->update($merged);
+            $note->increment('version');
+            $note->last_conflict = [
+                'detected_at' => now()->toIso8601String(),
+                'client_version' => $clientVersion,
+                'server_version' => $note->version,
+                'resolution' => 'auto_merge'
+            ];
+            $note->save();
+
+            return response()->json([
+                'status' => 'conflict_resolved',
+                'message' => 'Your changes were merged with server updates',
+                'data' => $note->fresh(),
+            ], 409);
+        }
+
+        // No conflict: Safe to update
+        $note->update($validated);
+        $note->increment('version');
+        $note->save();
+
         return response()->json([
+            'status' => 'success',
             'message' => 'Note updated successfully.',
-            'data' => $note,
+            'data' => $note->fresh(),
         ]);
+    }
+
+    /**
+     * Smart merge strategy for concurrent edits
+     * 
+     * When two versions conflict, merge at field level.
+     * Since we don't have access to the common ancestor (what both clients loaded),
+     * we use this strategy:
+     * - If client didn't send the field: keep server version
+     * - If client sent the field:
+     *   - If it matches server version: no conflict, keep it
+     *   - If it differs from server version: conflict
+     *     - For content: merge intelligently  
+     *     - For other fields: use client version (latest change wins)
+     */
+    private function smartMerge(array $original, array $clientData, array $currentData, Note $note): array
+    {
+        $merged = [];
+
+        // Fields to merge
+        $fields = ['title', 'content', 'category', 'color', 'is_pinned'];
+
+        foreach ($fields as $field) {
+            // Get values from client request and current DB state
+            $clientVal = $clientData[$field] ?? null;
+            $serverVal = $currentData[$field] ?? null;
+
+            // Check if client sent an update for this field
+            $clientSentUpdate = isset($clientData[$field]);
+
+            if (!$clientSentUpdate) {
+                // Client didn't send this field: keep current server value
+                $merged[$field] = $serverVal;
+            } else if ($clientVal === $serverVal) {
+                // Client sent same value as server has now: no conflict
+                $merged[$field] = $serverVal;
+            } else if ($field === 'content') {
+                // Content conflict: merge intelligently
+                $originalVal = $original[$field] ?? $serverVal;
+                $merged[$field] = $this->mergeContent($originalVal, $clientVal, $serverVal);
+            } else {
+                // Metadata conflict: use client version (latest change wins)
+                $merged[$field] = $clientVal;
+            }
+        }
+
+        return $merged;
+    }
+
+    /**
+     * Merge content when both client and server made changes
+     * 
+     * Since we don't have the true common ancestor, we detect if both
+     * are appending or modifying and attempt to combine them intelligently.
+     */
+    private function mergeContent(string $originalVal, string $clientContent, string $serverContent): string
+    {
+        // Case 1: Both are appending to the original (most common)
+        if (strpos($serverContent, $originalVal) === 0 && strpos($clientContent, $originalVal) === 0) {
+            // Both start with original: combine the additions
+            $serverAddition = substr($serverContent, strlen($originalVal));
+            $clientAddition = substr($clientContent, strlen($originalVal));
+            
+            $combined = trim($originalVal . $serverAddition . $clientAddition);
+            return $combined;
+        }
+
+        // Case 2: One is appending and other is prepending
+        if (strpos($serverContent, $originalVal) === 0 && strpos($clientContent, $originalVal) !== false) {
+            // Server appends, client may prepend then append
+            if (strpos($clientContent, $originalVal) > 0) {
+                // Client prepended first
+                $clientPrefix = substr($clientContent, 0, strpos($clientContent, $originalVal));
+                $clientSuffix = substr($clientContent, strpos($clientContent, $originalVal) + strlen($originalVal));
+                $serverSuffix = substr($serverContent, strlen($originalVal));
+                
+                return trim($clientPrefix . $originalVal . $serverSuffix . $clientSuffix);
+            }
+        }
+
+        // Case 3: Client appending and server appending but to different base
+        // Try to combine additions if both contain original content somewhere
+        $serverContainsOriginal = strpos($serverContent, $originalVal) !== false;
+        $clientContainsOriginal = strpos($clientContent, $originalVal) !== false;
+        
+        if ($serverContainsOriginal && $clientContainsOriginal) {
+            $serverPos = strpos($serverContent, $originalVal);
+            $clientPos = strpos($clientContent, $originalVal);
+            
+            if ($serverPos === 0) {
+                // Server starts with original: append client's addition
+                $clientSuffix = substr($clientContent, $clientPos + strlen($originalVal));
+                return trim($serverContent . "\n" . $clientSuffix);
+            } else if ($clientPos === 0) {
+                // Client starts with original: append server's addition
+                $serverSuffix = substr($serverContent, $serverPos + strlen($originalVal));
+                return trim($clientContent . "\n" . $serverSuffix);
+            }
+        }
+
+        // Case 4: Can't determine merge strategy
+        // Append both with newline separator to preserve both
+        return $serverContent . "\n" . $clientContent;
     }
 
     public function destroy(Request $request, Note $note)
